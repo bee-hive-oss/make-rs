@@ -1,0 +1,9 @@
+{
+  "args": [
+    "--help"
+  ],
+  "expect_exit": 0,
+  "stdout_contains": [
+    "--jobs"
+  ]
+}

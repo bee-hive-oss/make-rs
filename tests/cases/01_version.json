@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--version"
+  ],
+  "expect_exit": 0,
+  "stdout_contains": [
+    "GNU Make 4.4.1",
+    "License GPLv3+"
+  ]
+}

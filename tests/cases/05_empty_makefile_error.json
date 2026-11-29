@@ -1,0 +1,13 @@
+{
+  "args": [
+    "-f",
+    "/dev/null"
+  ],
+  "expect_exit": 2,
+  "stderr_contains_any": [
+    "No targets",
+    "no targets",
+    "Nothing to be done",
+    "makefile"
+  ]
+}

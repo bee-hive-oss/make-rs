@@ -1,0 +1,12 @@
+{
+  "args": [
+    "-C",
+    "/no/such/make-dir"
+  ],
+  "expect_exit": 2,
+  "stderr_contains_any": [
+    "No such",
+    "not exist",
+    "chdir"
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "args": [
+    "-p",
+    "-f",
+    "/dev/null"
+  ],
+  "expect_exit": 0
+}

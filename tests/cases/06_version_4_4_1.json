@@ -1,0 +1,9 @@
+{
+  "args": [
+    "--version"
+  ],
+  "expect_exit": 0,
+  "stdout_contains": [
+    "4.4.1"
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--help"
+  ],
+  "expect_exit": 0,
+  "stdout_contains": [
+    "--just-print",
+    "bug-make@gnu.org"
+  ]
+}

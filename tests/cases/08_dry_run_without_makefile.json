@@ -1,0 +1,11 @@
+{
+  "args": [
+    "-n"
+  ],
+  "expect_exit": 2,
+  "stderr_contains_any": [
+    "No makefile",
+    "makefile",
+    "No targets"
+  ]
+}
