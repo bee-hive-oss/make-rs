@@ -3,6 +3,7 @@
 //! This stub handles `--help` and `--version` only. Later commits fill in
 //! option parsing and the rest of the tool.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -23,11 +24,21 @@ fn help_text() -> &'static str {
 /// The default goal is an owned name. `None` means there is no goal.
 /// Undefining `.DEFAULT_GOAL` stores `None`. A later lookup sees "no goal"
 /// and never a dangling pointer (Savannah #68769, GNU make 4.4.1 segfault).
+#[derive(Clone)]
+struct Var {
+    /// `:=` and `::=` are expanded once, when the line is read.
+    immediate: bool,
+    value: String,
+}
+
 struct Database {
     default_goal: Option<String>,
     oneshell: bool,
     shell: Option<String>,
     shellflags: Option<String>,
+    vars: BTreeMap<String, Var>,
+    /// Text written by `$(info ...)`, including the trailing newline.
+    info: String,
 }
 
 fn default_goal(db: &Database) -> Option<&str> {
@@ -40,6 +51,8 @@ fn apply_makefile(text: &str) -> Database {
         oneshell: false,
         shell: None,
         shellflags: None,
+        vars: BTreeMap::new(),
+        info: String::new(),
     };
     let mut in_define = false;
     for line in text.split('\n') {
@@ -63,12 +76,30 @@ fn apply_makefile(text: &str) -> Database {
             }
             continue;
         }
-        if let Some((name, value)) = assignment(line) {
+        if let Some((name, immediate, value)) = assignment(line) {
+            let stored = if immediate {
+                let mut stack = Vec::new();
+                expand(&value, &db.vars, &mut db.info, &mut stack)
+            } else {
+                value
+            };
             if name == "SHELL" {
-                db.shell = Some(value);
+                db.shell = Some(stored.clone());
             } else if name == ".SHELLFLAGS" {
-                db.shellflags = Some(value);
+                db.shellflags = Some(stored.clone());
             }
+            db.vars.insert(
+                name,
+                Var {
+                    immediate,
+                    value: stored,
+                },
+            );
+            continue;
+        }
+        if trimmed.starts_with("$(") || trimmed.starts_with("${") {
+            let mut stack = Vec::new();
+            let _ = expand(trimmed, &db.vars, &mut db.info, &mut stack);
             continue;
         }
         if let Some(target) = rule_target(line) {
@@ -148,7 +179,7 @@ fn command_argv(shell: &str, shellflags: &str, line: &str) -> Vec<String> {
     argv
 }
 
-fn assignment(line: &str) -> Option<(String, String)> {
+fn assignment(line: &str) -> Option<(String, bool, String)> {
     if line.starts_with('\t') {
         return None;
     }
@@ -172,7 +203,228 @@ fn assignment(line: &str) -> Option<(String, String)> {
     // Keep trailing spaces. GNU make keeps them, and a later `let` bug
     // depends on that. Drop only the padding just after the operator.
     let value = trimmed[eq + 1..].trim_start();
-    Some((name.to_string(), value.to_string()))
+    let immediate = trimmed[op_start..eq].contains(':');
+    Some((name.to_string(), immediate, value.to_string()))
+}
+
+/// Whitespace-separated words. A run of two or more trailing blanks is one
+/// empty word. GNU make's `let` walks that empty word through a NULL pointer
+/// and segfaults (Savannah #67701). The empty word is an empty string here.
+fn let_words(list: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut rest = list;
+    while let Some(start) = rest.find(|c: char| !c.is_whitespace()) {
+        rest = &rest[start..];
+        let end = rest
+            .find(char::is_whitespace)
+            .unwrap_or(rest.len());
+        words.push(rest[..end].to_string());
+        rest = &rest[end..];
+    }
+    let trailing = list.chars().rev().take_while(|c| c.is_whitespace()).count();
+    if trailing >= 2 {
+        words.push(String::new());
+    }
+    words
+}
+
+fn let_bindings(names: &[String], list: &str) -> Vec<(String, String)> {
+    let words = let_words(list);
+    let mut bound = Vec::new();
+    let mut idx = 0;
+    for (n, name) in names.iter().enumerate() {
+        if n + 1 == names.len() {
+            let rest = if idx >= words.len() {
+                String::new()
+            } else {
+                words[idx..].join(" ")
+            };
+            bound.push((name.clone(), rest));
+        } else if idx < words.len() {
+            bound.push((name.clone(), words[idx].clone()));
+            idx += 1;
+        } else {
+            bound.push((name.clone(), String::new()));
+        }
+    }
+    bound
+}
+
+fn make_words(text: &str) -> Vec<String> {
+    text.split_whitespace().map(str::to_string).collect()
+}
+
+fn expand(text: &str, vars: &BTreeMap<String, Var>, info: &mut String, stack: &mut Vec<String>) -> String {
+    if stack.len() > 32 {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '$' || i + 1 >= chars.len() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if chars[i + 1] == '$' {
+            out.push('$');
+            i += 2;
+            continue;
+        }
+        if chars[i + 1] == '(' || chars[i + 1] == '{' {
+            let open = chars[i + 1];
+            let close = if open == '(' { ')' } else { '}' };
+            i += 2;
+            let start = i;
+            let mut depth = 1;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == open {
+                    depth += 1;
+                } else if chars[i] == close {
+                    depth -= 1;
+                }
+                if depth > 0 {
+                    i += 1;
+                }
+            }
+            let inner: String = chars[start..i].iter().collect();
+            if i < chars.len() && chars[i] == close {
+                i += 1;
+            }
+            out.push_str(&expand_ref(&inner, vars, info, stack));
+            continue;
+        }
+        let name = chars[i + 1].to_string();
+        out.push_str(&lookup(&name, vars, info, stack));
+        i += 2;
+    }
+    out
+}
+
+fn expand_ref(inner: &str, vars: &BTreeMap<String, Var>, info: &mut String, stack: &mut Vec<String>) -> String {
+    if let Some((name, args)) = function_call(inner) {
+        return match name.as_str() {
+            "let" => eval_let(&args, vars, info, stack),
+            "call" => eval_call(&args, vars, info, stack),
+            "info" => {
+                let text = expand(args.first().map(String::as_str).unwrap_or(""), vars, info, stack);
+                info.push_str(&text);
+                info.push('\n');
+                String::new()
+            }
+            _ => lookup(&name, vars, info, stack),
+        };
+    }
+    lookup(inner.trim(), vars, info, stack)
+}
+
+fn lookup(name: &str, vars: &BTreeMap<String, Var>, info: &mut String, stack: &mut Vec<String>) -> String {
+    if stack.iter().any(|seen| seen == name) {
+        return String::new();
+    }
+    let Some(var) = vars.get(name) else {
+        return String::new();
+    };
+    if var.immediate {
+        return var.value.clone();
+    }
+    stack.push(name.to_string());
+    let value = expand(&var.value, vars, info, stack);
+    stack.pop();
+    value
+}
+
+fn function_call(inner: &str) -> Option<(String, Vec<String>)> {
+    let mut name = String::new();
+    let mut chars = inner.chars();
+    for ch in chars.by_ref() {
+        if ch.is_whitespace() || ch == ',' {
+            break;
+        }
+        name.push(ch);
+    }
+    if !matches!(name.as_str(), "let" | "call" | "info") {
+        return None;
+    }
+    let rest: String = chars.collect();
+    let rest = rest.strip_prefix(' ').unwrap_or(&rest);
+    if name == "info" {
+        return Some((name, vec![rest.to_string()]));
+    }
+    Some((name, split_args(rest)))
+}
+
+fn split_args(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() && (chars[i + 1] == '(' || chars[i + 1] == '{') {
+            let open = chars[i + 1];
+            let close = if open == '(' { ')' } else { '}' };
+            cur.push('$');
+            cur.push(open);
+            i += 2;
+            let mut depth = 1;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == open {
+                    depth += 1;
+                } else if chars[i] == close {
+                    depth -= 1;
+                }
+                if depth > 0 {
+                    cur.push(chars[i]);
+                }
+                i += 1;
+            }
+            if depth == 0 {
+                cur.push(close);
+            }
+            continue;
+        }
+        if chars[i] == ',' {
+            args.push(std::mem::take(&mut cur));
+            i += 1;
+            continue;
+        }
+        cur.push(chars[i]);
+        i += 1;
+    }
+    args.push(cur);
+    args
+}
+
+fn eval_let(args: &[String], vars: &BTreeMap<String, Var>, info: &mut String, stack: &mut Vec<String>) -> String {
+    let names_text = expand(args.first().map(String::as_str).unwrap_or(""), vars, info, stack);
+    let list_text = expand(args.get(1).map(String::as_str).unwrap_or(""), vars, info, stack);
+    let body = args.get(2).cloned().unwrap_or_default();
+    let names = make_words(&names_text);
+    let mut local = vars.clone();
+    for (name, value) in let_bindings(&names, &list_text) {
+        local.insert(name, Var { immediate: true, value });
+    }
+    let mut nested = stack.clone();
+    expand(&body, &local, info, &mut nested)
+}
+
+fn eval_call(args: &[String], vars: &BTreeMap<String, Var>, info: &mut String, stack: &mut Vec<String>) -> String {
+    let fname = expand(args.first().map(String::as_str).unwrap_or(""), vars, info, stack);
+    let body = vars.get(fname.trim()).map(|var| var.value.clone()).unwrap_or_default();
+    let mut local = vars.clone();
+    for (i, arg) in args.iter().skip(1).enumerate() {
+        let value = expand(arg, vars, info, stack);
+        local.insert(
+            (i + 1).to_string(),
+            Var {
+                immediate: true,
+                value,
+            },
+        );
+    }
+    let mut nested = stack.clone();
+    expand(&body, &local, info, &mut nested)
 }
 
 fn undefine_names(line: &str) -> Option<Vec<String>> {
@@ -250,6 +502,9 @@ fn dispatch() -> i32 {
         return 2;
     };
     let db = apply_makefile(&text);
+    if !db.info.is_empty() {
+        print!("{}", db.info);
+    }
     // Build the shell argv even when recipe execution is not implemented.
     // A quoted `.SHELLFLAGS` must not crash (Savannah #67777).
     if let (Some(shell), Some(flags)) = (db.shell.as_deref(), db.shellflags.as_deref())
@@ -333,6 +588,31 @@ mod tests {
             "world",
         );
         assert_eq!(argv, vec!["echo", "hello", "world"]);
+    }
+
+    #[test]
+    fn let_two_trailing_spaces_are_an_empty_binding() {
+        let list = "m_greetings.cpp  ";
+        assert_eq!(list.len(), "m_greetings.cpp".len() + 2);
+        let names = make_words("src mod rest");
+        let bound = let_bindings(&names, list);
+        assert_eq!(bound[0], ("src".to_string(), "m_greetings.cpp".to_string()));
+        assert_eq!(bound[1].1, "");
+        assert_eq!(bound[2].1, "");
+        assert_eq!(let_words("m_greetings.cpp ").len(), 1);
+    }
+
+    #[test]
+    fn let_makefile_with_trailing_spaces_does_not_panic() {
+        let text = "\
+PAIR_LIST = m_greetings.cpp  \n\
+check_pair = $(let src mod rest,$1, )\n\
+checked_list ::= $(call check_pair,$(PAIR_LIST))\n\
+$(info $(checked_list))\n";
+        assert!(text.lines().next().unwrap().ends_with("  "));
+        let db = apply_makefile(text);
+        assert_eq!(db.info, " \n");
+        assert!(default_goal(&db).is_none());
     }
 
     #[test]
