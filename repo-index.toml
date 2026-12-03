@@ -8,3 +8,11 @@ auto = true                       # automatic SCOREBOARD.md rows
 
 [tests]
 command = "./check.sh"            # the public test command, run on GitHub and on Levo
+
+[github_ci]
+reference = "/usr/local/bin/make"
+tool = "GNU Make 4.4.1"
+
+[github_ci.counts]
+GNU_SELFCHECK = { total = 137, min = 133 }
+GNU_TESTSUITE = { total = 137, min = 0 }
