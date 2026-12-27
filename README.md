@@ -1,5 +1,13 @@
 # make-rs
 
+[![CI](https://img.shields.io/github/actions/workflow/status/bee-hive-oss/make-rs/.github/workflows/ci.yml?branch=main&label=CI)](https://github.com/bee-hive-oss/make-rs/blob/main/.github/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![0/137](https://img.shields.io/badge/official_suite-0%2F137-lightgrey)](SCOREBOARD.md)
+
+Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
+
+make-rs is a faithful Rust port of GNU make 4.4.1. The current official-suite score is 0/137. The full history is in [SCOREBOARD.md](SCOREBOARD.md).
+
 A faithful Rust port of [GNU make](https://www.gnu.org/software/make/) 4.4.1.
 The program is meant to match GNU make: the same messages, exit codes, and
 files written. It does not add features beyond that port.
