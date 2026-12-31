@@ -107,7 +107,8 @@ fn apply_makefile(text: &str) -> Database {
     };
     let mut effects = Effects::default();
     let mut in_recipe = false;
-    for line in text.split('\n') {
+    // Editors on Windows put a byte order mark in front of the first line.
+    for line in text.trim_start_matches('\u{feff}').split('\n') {
         if effects.error.is_some() {
             break;
         }
@@ -125,13 +126,12 @@ fn apply_makefile(text: &str) -> Database {
         let line = strip_comment(line);
         let line = line.as_str();
         let trimmed = line.trim();
-        if let Some(names) = undefine_names(line) {
-            for name in names {
-                if name == ".DEFAULT_GOAL" {
-                    db.default_goal = None;
-                }
-                db.vars.remove(&name);
+        if let Some(name) = undefined_name(line) {
+            let name = expand_name(name, &db.vars, &mut effects);
+            if name == ".DEFAULT_GOAL" {
+                db.default_goal = None;
             }
+            db.vars.remove(&name);
             continue;
         }
         if let Some((name, immediate, stored)) = assignment(line, &db.vars, &mut effects) {
@@ -149,6 +149,9 @@ fn apply_makefile(text: &str) -> Database {
                 },
             );
             continue;
+        }
+        if effects.error.is_some() {
+            break;
         }
         if trimmed.starts_with("$(") || trimmed.starts_with("${") {
             let mut stack = Vec::new();
@@ -323,11 +326,19 @@ fn assignment(
     if name.is_empty() || name.contains(':') || name.split_whitespace().nth(1).is_some() {
         return None;
     }
+    // In `$(info=1)` the `=` belongs to a reference.
+    if name.matches(['(', '{']).count() != name.matches([')', '}']).count() {
+        return None;
+    }
+    let name = expand_name(name, vars, effects);
+    if effects.error.is_some() {
+        return None;
+    }
     // Keep trailing spaces. GNU make keeps them, and a later `let` bug
     // depends on that. Drop only the padding just after the operator.
     let value = trimmed[eq + 1..].trim_start();
     let operator = &trimmed[op_start..eq];
-    if let Some(old) = vars.get(name)
+    if let Some(old) = vars.get(&name)
         && matches!(operator, "+" | "?")
     {
         let mut joined = old.value.clone();
@@ -342,17 +353,26 @@ fn assignment(
             }
             joined.push_str(&added);
         }
-        return Some((name.to_string(), old.immediate, joined));
+        return Some((name, old.immediate, joined));
     }
     if !operator.contains(':') {
-        return Some((name.to_string(), false, value.to_string()));
+        return Some((name, false, value.to_string()));
     }
     let expanded = expand(value, vars, effects, &mut Vec::new());
     // `:::=` expands now, but a later `+=` appends to it without expanding.
     if operator == ":::" {
-        return Some((name.to_string(), false, expanded.replace('$', "$$")));
+        return Some((name, false, expanded.replace('$', "$$")));
     }
-    Some((name.to_string(), true, expanded))
+    Some((name, true, expanded))
+}
+
+/// The name of a variable that is set or undefined. It may contain references.
+fn expand_name(name: &str, vars: &BTreeMap<String, Var>, effects: &mut Effects) -> String {
+    let name = expand(name, vars, effects, &mut Vec::new());
+    if name.is_empty() && effects.error.is_none() {
+        effects.error = Some(format!("{}: *** empty variable name.  Stop.", effects.line));
+    }
+    name
 }
 
 /// True when a line ends with a backslash that is not escaped itself.
@@ -507,7 +527,7 @@ fn expand_ref(
         effects.unsupported(&what);
         return String::new();
     }
-    lookup(inner.trim(), vars, effects, stack)
+    lookup(inner, vars, effects, stack)
 }
 
 /// What `$(inner)` needs that is missing here, if it is more than a variable name.
@@ -547,26 +567,17 @@ fn lookup(name: &str, vars: &BTreeMap<String, Var>, effects: &mut Effects, stack
 
 /// The function that `$(inner)` or `${inner}` calls, and its arguments.
 fn function_call(inner: &str, open: char) -> Option<(String, Vec<String>)> {
-    let mut name = String::new();
-    let mut chars = inner.chars();
-    for ch in chars.by_ref() {
-        if ch.is_whitespace() || ch == ',' {
-            break;
-        }
-        name.push(ch);
-    }
-    if !matches!(name.as_str(), "let" | "call" | "info") {
-        return None;
-    }
-    let rest: String = chars.collect();
+    // Without a blank it is a variable: `$(info)` or `$(info,a)`.
+    let (name, rest) = inner.split_once(char::is_whitespace)?;
     // The last argument that a function takes keeps its commas.
-    let most = match name.as_str() {
+    let most = match name {
         "info" => 1,
         "let" => 3,
-        _ => usize::MAX,
+        "call" => usize::MAX,
+        _ => return None,
     };
     let args = split_args(rest.trim_start(), open, most);
-    Some((name, args))
+    Some((name.to_string(), args))
 }
 
 /// Split at the commas that are not inside a pair of the call's own brackets.
@@ -638,13 +649,10 @@ fn eval_call(args: &[String], vars: &BTreeMap<String, Var>, effects: &mut Effect
     expand(&body, &local, effects, &mut nested)
 }
 
-fn undefine_names(line: &str) -> Option<Vec<String>> {
-    let rest = line.trim().strip_prefix("undefine ")?;
-    let rest = rest.split('#').next().unwrap_or(rest).trim();
-    if rest.is_empty() {
-        return None;
-    }
-    Some(rest.split_whitespace().map(str::to_string).collect())
+/// The rest of an `undefine` line. GNU make takes all of it for one name.
+fn undefined_name(line: &str) -> Option<&str> {
+    let (word, name) = line.trim().split_once(char::is_whitespace)?;
+    (word == "undefine").then_some(name.trim_start())
 }
 
 fn rule_target(line: &str) -> Option<String> {
@@ -867,6 +875,10 @@ mod tests {
             ("A :::= 2", "2"),
             ("all:A=1", ""),
             ("A = 1\nundefine A", ""),
+            ("A = 1\nB = 2\nundefine A B", "1"),
+            ("N = A\nA = 1\nundefine $(N)", ""),
+            ("N = A\n$(N) = 1\n${N} += 2", "1 2"),
+            ("\u{feff}A = 1", "1"),
             ("A = x # c", "x "),
             ("A = x\\#c", "x#c"),
             ("A = x\\\\#c", "x\\"),
@@ -969,6 +981,7 @@ $(info $(checked_list))\n";
             ("$(info x", "1: *** unterminated call to function 'info': missing ')'.  Stop."),
             ("A := ${x", "1: *** unterminated variable reference.  Stop."),
             ("x", "1: *** missing separator.  Stop."),
+            ("$(E) = 1", "1: *** empty variable name.  Stop."),
         ] {
             let db = apply_makefile(&format!("{line}\n$(info after)\n"));
             assert_eq!((db.info.as_str(), db.error.as_deref()), ("", Some(error)), "{line}");
@@ -997,6 +1010,11 @@ $(info $(checked_list))\n";
         assert_eq!(info("F = $1-$2\n$(info $(call F,(a,b),c))\n"), "(a,b)-c\n");
         assert_eq!(info("F = $1-$2\n$(info ${call F,(a,b),c})\n"), "(a-b)\n");
         assert_eq!(info("$(info   a, b)\n"), "a, b\n");
+        // A function name needs a blank after it, and blanks are part of a variable name.
+        assert_eq!(
+            info("info,a = 1\nA = 2\n$(info $(info,a)$( A)$(A ))\n"),
+            "1\n"
+        );
     }
 
     #[test]
