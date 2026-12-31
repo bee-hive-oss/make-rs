@@ -8,9 +8,10 @@ use std::fs;
 use std::path::Path;
 
 fn program_name() -> String {
-    std::env::args()
-        .next()
-        .unwrap_or_else(|| "make".to_string())
+    std::env::args_os().next().map_or_else(
+        || "make".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 fn version_text() -> &'static str {
@@ -29,6 +30,53 @@ struct Var {
     /// `:=` and `::=` are expanded once, when the line is read.
     immediate: bool,
     value: String,
+    /// Makefile line of the definition, for error messages.
+    line: usize,
+}
+
+/// Deepest nesting of references that is expanded. GNU make has no such limit
+/// for `$(call ...)` and crashes when a function calls itself forever.
+const MAX_DEPTH: usize = 600;
+
+/// Functions of GNU make that are not supported yet. Read as a variable, their
+/// name would expand to nothing without a word.
+const UNSUPPORTED_FUNCTIONS: [&str; 36] = [
+    "abspath", "addprefix", "addsuffix", "and", "basename", "dir", "error", "eval", "file",
+    "filter", "filter-out", "findstring", "firstword", "flavor", "foreach", "guile", "if",
+    "intcmp", "join", "lastword", "notdir", "or", "origin", "patsubst", "realpath", "shell",
+    "sort", "strip", "subst", "suffix", "value", "warning", "wildcard", "word", "wordlist",
+    "words",
+];
+
+/// Directives that are not supported yet and change what other lines mean.
+const UNSUPPORTED_DIRECTIVES: [&str; 13] = [
+    "define", "ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "include", "-include",
+    "sinclude", "load", "-load", "override",
+];
+
+/// What expanding text does besides returning a value.
+#[derive(Default)]
+struct Effects {
+    info: String,
+    /// The first fatal error as `LINE: *** MESSAGE.  Stop.`. Nothing is expanded after it.
+    error: Option<String>,
+    /// Makefile line being read.
+    line: usize,
+    depth: usize,
+}
+
+impl Effects {
+    fn unsupported(&mut self, what: &str) {
+        self.error = Some(format!("{}: *** {what} is not supported yet.  Stop.", self.line));
+    }
+
+    fn unterminated(&mut self, inner: &str, close: char) {
+        let what = match function_call(inner) {
+            Some((name, _)) => format!("call to function '{name}': missing '{close}'"),
+            None => "variable reference".to_string(),
+        };
+        self.error = Some(format!("{}: *** unterminated {what}.  Stop.", self.line));
+    }
 }
 
 struct Database {
@@ -39,6 +87,8 @@ struct Database {
     vars: BTreeMap<String, Var>,
     /// Text written by `$(info ...)`, including the trailing newline.
     info: String,
+    /// Fatal error that stopped reading, see `Effects::error`.
+    error: Option<String>,
 }
 
 fn default_goal(db: &Database) -> Option<&str> {
@@ -53,21 +103,26 @@ fn apply_makefile(text: &str) -> Database {
         shellflags: None,
         vars: BTreeMap::new(),
         info: String::new(),
+        error: None,
     };
-    let mut in_define = false;
+    let mut effects = Effects::default();
+    let mut in_recipe = false;
     for line in text.split('\n') {
+        if effects.error.is_some() {
+            break;
+        }
+        effects.line += 1;
+        // Recipes are not run yet, so a line that continues one is only skipped.
+        if in_recipe || line.starts_with('\t') {
+            in_recipe = is_continued(line);
+            continue;
+        }
+        if let Some(what) = unsupported_line(line) {
+            effects.unsupported(&what);
+            break;
+        }
         let line = line.trim_end_matches('\r');
         let trimmed = line.trim();
-        if in_define {
-            if trimmed == "endef" {
-                in_define = false;
-            }
-            continue;
-        }
-        if trimmed.starts_with("define ") {
-            in_define = true;
-            continue;
-        }
         if let Some(names) = undefine_names(line) {
             for name in names {
                 if name == ".DEFAULT_GOAL" {
@@ -79,7 +134,7 @@ fn apply_makefile(text: &str) -> Database {
         if let Some((name, immediate, value)) = assignment(line) {
             let stored = if immediate {
                 let mut stack = Vec::new();
-                expand(&value, &db.vars, &mut db.info, &mut stack)
+                expand(&value, &db.vars, &mut effects, &mut stack)
             } else {
                 value
             };
@@ -93,13 +148,14 @@ fn apply_makefile(text: &str) -> Database {
                 Var {
                     immediate,
                     value: stored,
+                    line: effects.line,
                 },
             );
             continue;
         }
         if trimmed.starts_with("$(") || trimmed.starts_with("${") {
             let mut stack = Vec::new();
-            let _ = expand(trimmed, &db.vars, &mut db.info, &mut stack);
+            let _ = expand(trimmed, &db.vars, &mut effects, &mut stack);
             continue;
         }
         if let Some(target) = rule_target(line) {
@@ -110,8 +166,16 @@ fn apply_makefile(text: &str) -> Database {
             {
                 db.default_goal = Some(target);
             }
+        } else if !line.contains(':')
+            && !line.starts_with('\t')
+            && !matches!(trimmed.split_whitespace().next(), None | Some("export" | "unexport" | "vpath"))
+            && !trimmed.starts_with('#')
+        {
+            effects.error = Some(format!("{}: *** missing separator.  Stop.", effects.line));
         }
     }
+    db.info = effects.info;
+    db.error = effects.error;
     db
 }
 
@@ -207,6 +271,30 @@ fn assignment(line: &str) -> Option<(String, bool, String)> {
     Some((name.to_string(), immediate, value.to_string()))
 }
 
+/// True when a line ends with a backslash that is not escaped itself.
+fn is_continued(line: &str) -> bool {
+    let line = line.trim_end_matches('\r');
+    (line.len() - line.trim_end_matches('\\').len()) % 2 == 1
+}
+
+/// What a line needs that is missing here. Ignoring it would print or define
+/// something else than GNU make does.
+fn unsupported_line(line: &str) -> Option<String> {
+    let line = line.trim_end_matches('\r');
+    if is_continued(line) {
+        return Some("a line that ends with a backslash".to_string());
+    }
+    let first = line.split_whitespace().next()?;
+    if UNSUPPORTED_DIRECTIVES.contains(&first)
+        || (matches!(first, "export" | "private") && line.contains('='))
+    {
+        return Some(first.to_string());
+    }
+    let (name, _) = line.split_once("!=")?;
+    (!name.trim().contains(|c: char| c.is_whitespace() || ":=#".contains(c)))
+        .then(|| "!=".to_string())
+}
+
 /// Whitespace-separated words. A run of two or more trailing blanks is one
 /// empty word. GNU make's `let` walks that empty word through a NULL pointer
 /// and segfaults (Savannah #67701). The empty word is an empty string here.
@@ -254,14 +342,19 @@ fn make_words(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_string).collect()
 }
 
-fn expand(text: &str, vars: &BTreeMap<String, Var>, info: &mut String, stack: &mut Vec<String>) -> String {
-    if stack.len() > 32 {
+fn expand(text: &str, vars: &BTreeMap<String, Var>, effects: &mut Effects, stack: &mut Vec<String>) -> String {
+    if effects.depth == MAX_DEPTH {
+        effects.error = Some(format!(
+            "{}: *** References are nested too deeply.  Stop.",
+            effects.line
+        ));
         return String::new();
     }
+    effects.depth += 1;
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut i = 0;
-    while i < chars.len() {
+    while i < chars.len() && effects.error.is_none() {
         if chars[i] != '$' || i + 1 >= chars.len() {
             out.push(chars[i]);
             i += 1;
@@ -289,48 +382,76 @@ fn expand(text: &str, vars: &BTreeMap<String, Var>, info: &mut String, stack: &m
                 }
             }
             let inner: String = chars[start..i].iter().collect();
-            if i < chars.len() && chars[i] == close {
-                i += 1;
+            if i == chars.len() {
+                effects.unterminated(&inner, close);
+                break;
             }
-            out.push_str(&expand_ref(&inner, vars, info, stack));
+            i += 1;
+            out.push_str(&expand_ref(&inner, vars, effects, stack));
             continue;
         }
         let name = chars[i + 1].to_string();
-        out.push_str(&lookup(&name, vars, info, stack));
+        out.push_str(&lookup(&name, vars, effects, stack));
         i += 2;
     }
+    effects.depth -= 1;
     out
 }
 
-fn expand_ref(inner: &str, vars: &BTreeMap<String, Var>, info: &mut String, stack: &mut Vec<String>) -> String {
+fn expand_ref(inner: &str, vars: &BTreeMap<String, Var>, effects: &mut Effects, stack: &mut Vec<String>) -> String {
     if let Some((name, args)) = function_call(inner) {
         return match name.as_str() {
-            "let" => eval_let(&args, vars, info, stack),
-            "call" => eval_call(&args, vars, info, stack),
+            "let" => eval_let(&args, vars, effects, stack),
+            "call" => eval_call(&args, vars, effects, stack),
             "info" => {
-                let text = expand(args.first().map(String::as_str).unwrap_or(""), vars, info, stack);
-                info.push_str(&text);
-                info.push('\n');
+                let text = expand(args.first().map(String::as_str).unwrap_or(""), vars, effects, stack);
+                if effects.error.is_none() {
+                    effects.info.push_str(&text);
+                    effects.info.push('\n');
+                }
                 String::new()
             }
-            _ => lookup(&name, vars, info, stack),
+            _ => lookup(&name, vars, effects, stack),
         };
     }
-    lookup(inner.trim(), vars, info, stack)
-}
-
-fn lookup(name: &str, vars: &BTreeMap<String, Var>, info: &mut String, stack: &mut Vec<String>) -> String {
-    if stack.iter().any(|seen| seen == name) {
+    if let Some(what) = unsupported_reference(inner) {
+        effects.unsupported(&what);
         return String::new();
     }
+    lookup(inner.trim(), vars, effects, stack)
+}
+
+/// What `$(inner)` needs that is missing here, if it is more than a variable name.
+fn unsupported_reference(inner: &str) -> Option<String> {
+    if let Some((word, _)) = inner.split_once(char::is_whitespace)
+        && UNSUPPORTED_FUNCTIONS.contains(&word)
+    {
+        Some(format!("$({word} ...)"))
+    } else if inner.contains('$') {
+        Some("a computed variable name".to_string())
+    } else if inner.split_once(':').is_some_and(|(_, rest)| rest.contains('=')) {
+        Some("$(NAME:FROM=TO)".to_string())
+    } else {
+        None
+    }
+}
+
+fn lookup(name: &str, vars: &BTreeMap<String, Var>, effects: &mut Effects, stack: &mut Vec<String>) -> String {
     let Some(var) = vars.get(name) else {
         return String::new();
     };
     if var.immediate {
         return var.value.clone();
     }
+    if stack.iter().any(|seen| seen == name) {
+        effects.error = Some(format!(
+            "{}: *** Recursive variable '{name}' references itself (eventually).  Stop.",
+            var.line
+        ));
+        return String::new();
+    }
     stack.push(name.to_string());
-    let value = expand(&var.value, vars, info, stack);
+    let value = expand(&var.value, vars, effects, stack);
     stack.pop();
     value
 }
@@ -396,35 +517,43 @@ fn split_args(input: &str) -> Vec<String> {
     args
 }
 
-fn eval_let(args: &[String], vars: &BTreeMap<String, Var>, info: &mut String, stack: &mut Vec<String>) -> String {
-    let names_text = expand(args.first().map(String::as_str).unwrap_or(""), vars, info, stack);
-    let list_text = expand(args.get(1).map(String::as_str).unwrap_or(""), vars, info, stack);
+fn eval_let(args: &[String], vars: &BTreeMap<String, Var>, effects: &mut Effects, stack: &mut Vec<String>) -> String {
+    let names_text = expand(args.first().map(String::as_str).unwrap_or(""), vars, effects, stack);
+    let list_text = expand(args.get(1).map(String::as_str).unwrap_or(""), vars, effects, stack);
     let body = args.get(2).cloned().unwrap_or_default();
     let names = make_words(&names_text);
     let mut local = vars.clone();
     for (name, value) in let_bindings(&names, &list_text) {
-        local.insert(name, Var { immediate: true, value });
+        local.insert(
+            name,
+            Var {
+                immediate: true,
+                value,
+                line: effects.line,
+            },
+        );
     }
     let mut nested = stack.clone();
-    expand(&body, &local, info, &mut nested)
+    expand(&body, &local, effects, &mut nested)
 }
 
-fn eval_call(args: &[String], vars: &BTreeMap<String, Var>, info: &mut String, stack: &mut Vec<String>) -> String {
-    let fname = expand(args.first().map(String::as_str).unwrap_or(""), vars, info, stack);
+fn eval_call(args: &[String], vars: &BTreeMap<String, Var>, effects: &mut Effects, stack: &mut Vec<String>) -> String {
+    let fname = expand(args.first().map(String::as_str).unwrap_or(""), vars, effects, stack);
     let body = vars.get(fname.trim()).map(|var| var.value.clone()).unwrap_or_default();
     let mut local = vars.clone();
     for (i, arg) in args.iter().skip(1).enumerate() {
-        let value = expand(arg, vars, info, stack);
+        let value = expand(arg, vars, effects, stack);
         local.insert(
             (i + 1).to_string(),
             Var {
                 immediate: true,
                 value,
+                line: effects.line,
             },
         );
     }
     let mut nested = stack.clone();
-    expand(&body, &local, info, &mut nested)
+    expand(&body, &local, effects, &mut nested)
 }
 
 fn undefine_names(line: &str) -> Option<Vec<String>> {
@@ -456,20 +585,42 @@ fn rule_target(line: &str) -> Option<String> {
     }
 }
 
-fn read_default_makefile() -> Option<String> {
+/// Name and text of the first default makefile that exists. One that exists but
+/// cannot be read is an error. Going on to the next name would run other rules.
+fn read_default_makefile() -> Result<Option<(&'static str, String)>, String> {
     for name in ["GNUmakefile", "makefile", "Makefile"] {
-        let path = Path::new(name);
-        if path.is_file()
-            && let Ok(text) = fs::read_to_string(path)
-        {
-            return Some(text);
+        match fs::read_to_string(name) {
+            Ok(text) => return Ok(Some((name, text))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                let reason = err.to_string();
+                let reason = reason.split(" (os error").next().unwrap_or_default();
+                return Err(format!("{name}: {reason}"));
+            }
         }
     }
-    None
+    Ok(None)
 }
 
 fn no_targets_message(program: &str) -> String {
     format!("{program}: *** No targets.  Stop.\n")
+}
+
+/// True when one of the names is given before a `--`. After it every argument is a file name.
+fn given(args: &[String], names: [&str; 2]) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| names.contains(&a.as_str()))
+}
+
+/// Print a text and return the exit status. `print!` would panic on a full
+/// device or a closed pipe.
+fn print_text(mut out: impl std::io::Write, text: &str) -> i32 {
+    if let Err(err) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        let reason = err.to_string();
+        let reason = reason.split(" (os error").next().unwrap_or_default();
+        eprintln!("make: write error: stdout: {reason}");
+        return 1;
+    }
+    0
 }
 
 fn main() {
@@ -480,30 +631,43 @@ fn main() {
 }
 
 fn dispatch() -> i32 {
-    let args: Vec<String> = std::env::args().collect();
+    // Arguments are only compared with option names, so replaced bytes are harmless.
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let prog = program_name();
     let name = Path::new(&prog)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("make");
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{}", help_text());
-        return 0;
+    if given(&args, ["--help", "-h"]) {
+        return print_text(std::io::stdout(), help_text());
     }
-    if args.iter().any(|a| a == "--version" || a == "-v") {
-        print!("{}", version_text());
-        return 0;
+    if given(&args, ["--version", "-v"]) {
+        return print_text(std::io::stdout(), version_text());
     }
     if args.len() > 1 {
         eprintln!("{name}: Try '{name} --help' for more information.");
         return 2;
     }
-    let Some(text) = read_default_makefile() else {
-        return 2;
+    let (makefile, text) = match read_default_makefile() {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            eprintln!("{name}: *** No targets specified and no makefile found.  Stop.");
+            return 2;
+        }
+        Err(message) => {
+            eprintln!("{name}: {message}");
+            return 2;
+        }
     };
     let db = apply_makefile(&text);
-    if !db.info.is_empty() {
-        print!("{}", db.info);
+    if !db.info.is_empty() && print_text(std::io::stdout(), &db.info) != 0 {
+        return 1;
+    }
+    if let Some(error) = &db.error {
+        eprintln!("{makefile}:{error}");
+        return 2;
     }
     // Build the shell argv even when recipe execution is not implemented.
     // A quoted `.SHELLFLAGS` must not crash (Savannah #67777).
@@ -534,6 +698,23 @@ mod tests {
         let body = help_text();
         assert!(body.contains("--just-print"));
         assert!(body.contains("bug-make@gnu.org"));
+    }
+
+    #[test]
+    fn options_end_at_two_dashes() {
+        let help = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+            given(&args, ["--help", "-h"])
+        };
+        assert!(help("x -c --help"));
+        assert!(!help("x -c -- --help"));
+    }
+
+    #[test]
+    fn a_failed_write_is_an_exit_status() {
+        assert_eq!(print_text(Vec::new(), "text"), 0);
+        // A slice that is too short stands for a full device.
+        assert_eq!(print_text([0u8; 2].as_mut_slice(), "text"), 1);
     }
 
     #[test]
@@ -613,6 +794,68 @@ $(info $(checked_list))\n";
         let db = apply_makefile(text);
         assert_eq!(db.info, " \n");
         assert!(default_goal(&db).is_none());
+    }
+
+    #[test]
+    fn endless_references_are_errors() {
+        let recursive =
+            |line, name| format!("{line}: *** Recursive variable '{name}' references itself (eventually).  Stop.");
+        for (text, error) in [
+            ("A = $(B)\nB = $(A)\n$(info x$(A))\n", recursive(1, "A")),
+            ("\nA = $(A)\nC := $(A)$(info late)\n$(info later)\n", recursive(2, "A")),
+            (
+                "f = $(call f)$(call f)\n$(info $(call f))\n",
+                "2: *** References are nested too deeply.  Stop.".to_string(),
+            ),
+        ] {
+            let db = apply_makefile(text);
+            assert_eq!(db.error, Some(error), "{text}");
+            assert_eq!(db.info, "", "{text}");
+        }
+        assert_eq!(apply_makefile("A = 1\nA := $(A)2\n$(info $(A))\n").info, "12\n");
+    }
+
+    #[test]
+    fn long_reference_chains_are_expanded() {
+        let mut text = "v0 = end\n".to_string();
+        for n in 1..500 {
+            text.push_str(&format!("v{n} = $(v{})\n", n - 1));
+        }
+        text.push_str("$(info $(v499))\n");
+        assert_eq!(apply_makefile(&text).info, "end\n");
+    }
+
+    #[test]
+    fn unsupported_syntax_stops_before_wrong_output() {
+        for (line, what) in [
+            ("ifeq (a,b)", "ifeq"),
+            ("define X", "define"),
+            ("  include x", "include"),
+            ("export A = 1", "export"),
+            ("A != date", "!="),
+            ("A = a \\", "a line that ends with a backslash"),
+            ("$(info $(if a,b))", "$(if ...)"),
+            ("A := $(B$(C))", "a computed variable name"),
+            ("$(info $(A:a=b))", "$(NAME:FROM=TO)"),
+        ] {
+            let db = apply_makefile(&format!("$(info before)\n{line}\n$(info after)\n"));
+            assert_eq!(db.info, "before\n", "{line}");
+            let error = format!("2: *** {what} is not supported yet.  Stop.");
+            assert_eq!(db.error, Some(error), "{line}");
+        }
+        for (line, error) in [
+            ("$(info x", "1: *** unterminated call to function 'info': missing ')'.  Stop."),
+            ("A := ${x", "1: *** unterminated variable reference.  Stop."),
+            ("x", "1: *** missing separator.  Stop."),
+        ] {
+            let db = apply_makefile(&format!("{line}\n$(info after)\n"));
+            assert_eq!((db.info.as_str(), db.error.as_deref()), ("", Some(error)), "{line}");
+        }
+        let recipe = "all:\n\techo a \\\nifeq \\\n\tb\n$(info end)\n";
+        assert_eq!(apply_makefile(recipe).info, "end\n");
+        for line in ["export A", "all: ; [ a != b ]", "\tdefine", "A = a\\\\", "if = 1"] {
+            assert_eq!(apply_makefile(line).error, None, "{line}");
+        }
     }
 
     #[test]
