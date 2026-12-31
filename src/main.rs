@@ -406,12 +406,11 @@ fn let_bindings(names: &[String], list: &str) -> Vec<(String, String)> {
     let mut idx = 0;
     for (n, name) in names.iter().enumerate() {
         if n + 1 == names.len() {
-            let rest = if idx >= words.len() {
-                String::new()
-            } else {
-                words[idx..].join(" ")
-            };
-            bound.push((name.clone(), rest));
+            // The rest of the list as it is, with its blanks, like GNU make.
+            let rest = words[..idx].iter().fold(list.trim_start(), |rest, word| {
+                rest[word.len()..].trim_start()
+            });
+            bound.push((name.clone(), rest.to_string()));
         } else if idx < words.len() {
             bound.push((name.clone(), words[idx].clone()));
             idx += 1;
@@ -891,6 +890,20 @@ mod tests {
         assert_eq!(bound[1].1, "");
         assert_eq!(bound[2].1, "");
         assert_eq!(let_words("m_greetings.cpp ").len(), 1);
+    }
+
+    #[test]
+    fn the_last_let_name_keeps_the_blanks_of_the_rest() {
+        let names = make_words("first rest");
+        for (list, first, rest) in [
+            ("a b  c", "a", "b  c"),
+            (" a\t b \tc ", "a", "b \tc "),
+            ("a  ", "a", ""),
+            ("", "", ""),
+        ] {
+            let bound = let_bindings(&names, list);
+            assert_eq!((bound[0].1.as_str(), bound[1].1.as_str()), (first, rest), "{list:?}");
+        }
     }
 
     #[test]
