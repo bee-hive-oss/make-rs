@@ -561,6 +561,14 @@ fn expand_ref(
     stack: &mut Vec<String>,
 ) -> String {
     if let Some((name, args)) = function_call(inner, open) {
+        if name == "let" && args.len() < 3 {
+            effects.error = Some(format!(
+                "{}: *** insufficient number of arguments ({}) to function 'let'.  Stop.",
+                effects.line,
+                args.len()
+            ));
+            return String::new();
+        }
         return match name.as_str() {
             "let" => eval_let(&args, vars, effects, stack),
             "call" => eval_call(&args, vars, effects, stack),
@@ -683,9 +691,28 @@ fn eval_let(args: &[String], vars: &BTreeMap<String, Var>, effects: &mut Effects
     expand(&body, &local, effects, &mut nested)
 }
 
-fn eval_call(args: &[String], vars: &BTreeMap<String, Var>, effects: &mut Effects, stack: &mut Vec<String>) -> String {
-    let fname = expand(args.first().map(String::as_str).unwrap_or(""), vars, effects, stack);
-    let body = vars.get(fname.trim()).map(|var| var.value.clone()).unwrap_or_default();
+fn eval_call(
+    args: &[String],
+    vars: &BTreeMap<String, Var>,
+    effects: &mut Effects,
+    stack: &mut Vec<String>,
+) -> String {
+    let fname = expand(
+        args.first().map(String::as_str).unwrap_or(""),
+        vars,
+        effects,
+        stack,
+    );
+    let fname = fname.trim();
+    // GNU make runs the function then, even if a variable has the same name.
+    if UNSUPPORTED_FUNCTIONS.contains(&fname) || matches!(fname, "call" | "info" | "let") {
+        effects.unsupported(&format!("$(call {fname},...)"));
+        return String::new();
+    }
+    let body = vars
+        .get(fname)
+        .map(|var| var.value.clone())
+        .unwrap_or_default();
     let mut local = vars.clone();
     // An outer call may have had more arguments than this one.
     local.retain(|name, _| !name.bytes().all(|byte| byte.is_ascii_digit()));
@@ -693,7 +720,7 @@ fn eval_call(args: &[String], vars: &BTreeMap<String, Var>, effects: &mut Effect
         "0".to_string(),
         Var {
             immediate: true,
-            value: fname.trim().to_string(),
+            value: fname.to_string(),
             line: effects.line,
         },
     );
@@ -1035,6 +1062,8 @@ $(info $(checked_list))\n";
             ("CC ?= gcc", "$(CC)"),
             ("RM += -r", "$(RM)"),
             (".RECIPEPREFIX = >", ".RECIPEPREFIX"),
+            ("$(info $(call info,x))", "$(call info,...)"),
+            ("$(info $(call origin,A))", "$(call origin,...)"),
         ] {
             let db = apply_makefile(&format!("$(info before)\n{line}\n$(info after)\n"));
             assert_eq!(db.info, "before\n", "{line}");
@@ -1046,6 +1075,10 @@ $(info $(checked_list))\n";
             ("A := ${x", "1: *** unterminated variable reference.  Stop."),
             ("x", "1: *** missing separator.  Stop."),
             ("$(E) = 1", "1: *** empty variable name.  Stop."),
+            (
+                "$(let a,1)",
+                "1: *** insufficient number of arguments (2) to function 'let'.  Stop.",
+            ),
         ] {
             let db = apply_makefile(&format!("{line}\n$(info after)\n"));
             assert_eq!((db.info.as_str(), db.error.as_deref()), ("", Some(error)), "{line}");
