@@ -197,6 +197,26 @@ fn read_makefile(text: &str, vars: BTreeMap<String, Var>) -> Database {
             trimmed.split_whitespace().next(),
             Some("export" | "unexport" | "vpath")
         ) {
+            if let Some(names) = trimmed
+                .strip_prefix("un")
+                .unwrap_or(trimmed)
+                .strip_prefix("export")
+            {
+                // GNU make creates the variables, so a later `?=` does not set them.
+                let names = expand(names, &db.vars, &mut effects, &mut Vec::new());
+                for name in names.split_whitespace() {
+                    if !db.vars.contains_key(name) && !is_built_in(name, &db.vars) {
+                        db.vars.insert(
+                            name.to_string(),
+                            Var {
+                                immediate: false,
+                                value: String::new(),
+                                line: effects.line,
+                            },
+                        );
+                    }
+                }
+            }
             continue;
         }
         if tab {
@@ -973,6 +993,8 @@ mod tests {
             ("A = 1\nA ?= 2", "1"),
             ("A =\nA ?= 2", ""),
             ("A ?= 2", "2"),
+            ("N = A\nexport B $(N)\nA ?= 2", ""),
+            ("A = 1\nunexport A", "1"),
             ("A :::= 2", "2"),
             ("all:A=1", ""),
             ("A = 1\nundefine A", ""),
