@@ -206,10 +206,24 @@ fn read_makefile(text: &str, vars: BTreeMap<String, Var>) -> Database {
             ));
             break;
         }
-        if trimmed.starts_with("$(") || trimmed.starts_with("${") {
-            let mut stack = Vec::new();
-            after_rule = expand(trimmed, &db.vars, &mut effects, &mut stack).contains(':');
-            continue;
+        // shortcut: only a line that starts with a reference is expanded. The other
+        // rules matter for their first target alone, as long as none is run.
+        let expanded;
+        let line = if trimmed.starts_with("$(") || trimmed.starts_with("${") {
+            expanded = expand(trimmed, &db.vars, &mut effects, &mut Vec::new());
+            if expanded.trim().is_empty() || effects.error.is_some() {
+                continue;
+            }
+            expanded.as_str()
+        } else {
+            line
+        };
+        // `A B := 1` is a rule for A and B that sets a variable without a name.
+        let unnamed =
+            |(_, rest): (&str, &str)| rest.trim_start_matches([':', ' ']).starts_with('=');
+        if line.split_once(':').is_some_and(unnamed) {
+            effects.error = Some(format!("{}: *** empty variable name.  Stop.", effects.line));
+            break;
         }
         if let Some(target) = rule_target(line) {
             // `all: A=1` sets a variable, a line with a tab after it is no recipe.
@@ -1075,6 +1089,8 @@ $(info $(checked_list))\n";
             ("A := ${x", "1: *** unterminated variable reference.  Stop."),
             ("x", "1: *** missing separator.  Stop."),
             ("$(E) = 1", "1: *** empty variable name.  Stop."),
+            ("A B := 1", "1: *** empty variable name.  Stop."),
+            ("$(let a,1,x) = 1", "1: *** missing separator.  Stop."),
             (
                 "$(let a,1)",
                 "1: *** insufficient number of arguments (2) to function 'let'.  Stop.",
@@ -1127,6 +1143,7 @@ $(info $(checked_list))\n";
             ("all:\n\n# c\n\tA = 1", ""),
             ("all: ; b=2\n\tA = 1", ""),
             ("$(E)all:\n\tA = 1", ""),
+            ("$(E) all: b\n\tA = 1", ""),
         ] {
             let info = apply_makefile(&format!("{text}\n$(info [$(A)])\n")).info;
             assert!(info.ends_with(&format!("[{value}]\n")), "{text}: {info}");
@@ -1134,6 +1151,8 @@ $(info $(checked_list))\n";
         let error = "1: *** recipe commences before first target.  Stop.";
         assert_eq!(apply_makefile("\tall: b\n").error.as_deref(), Some(error));
         assert_eq!(apply_makefile("\t# c\n\t\n").error, None);
+        let goal = apply_makefile("T = x y\n$(T): z\n");
+        assert_eq!(default_goal(&goal), Some("x"));
     }
 
     #[test]
