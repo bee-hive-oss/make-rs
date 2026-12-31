@@ -71,7 +71,7 @@ impl Effects {
     }
 
     fn unterminated(&mut self, inner: &str, close: char) {
-        let what = match function_call(inner) {
+        let what = match function_call(inner, if close == ')' { '(' } else { '{' }) {
             Some((name, _)) => format!("call to function '{name}': missing '{close}'"),
             None => "variable reference".to_string(),
         };
@@ -470,7 +470,7 @@ fn expand(text: &str, vars: &BTreeMap<String, Var>, effects: &mut Effects, stack
                 break;
             }
             i += 1;
-            out.push_str(&expand_ref(&inner, vars, effects, stack));
+            out.push_str(&expand_ref(&inner, open, vars, effects, stack));
             continue;
         }
         let name = chars[i + 1].to_string();
@@ -481,8 +481,14 @@ fn expand(text: &str, vars: &BTreeMap<String, Var>, effects: &mut Effects, stack
     out
 }
 
-fn expand_ref(inner: &str, vars: &BTreeMap<String, Var>, effects: &mut Effects, stack: &mut Vec<String>) -> String {
-    if let Some((name, args)) = function_call(inner) {
+fn expand_ref(
+    inner: &str,
+    open: char,
+    vars: &BTreeMap<String, Var>,
+    effects: &mut Effects,
+    stack: &mut Vec<String>,
+) -> String {
+    if let Some((name, args)) = function_call(inner, open) {
         return match name.as_str() {
             "let" => eval_let(&args, vars, effects, stack),
             "call" => eval_call(&args, vars, effects, stack),
@@ -539,7 +545,8 @@ fn lookup(name: &str, vars: &BTreeMap<String, Var>, effects: &mut Effects, stack
     value
 }
 
-fn function_call(inner: &str) -> Option<(String, Vec<String>)> {
+/// The function that `$(inner)` or `${inner}` calls, and its arguments.
+fn function_call(inner: &str, open: char) -> Option<(String, Vec<String>)> {
     let mut name = String::new();
     let mut chars = inner.chars();
     for ch in chars.by_ref() {
@@ -552,51 +559,33 @@ fn function_call(inner: &str) -> Option<(String, Vec<String>)> {
         return None;
     }
     let rest: String = chars.collect();
-    let rest = rest.strip_prefix(' ').unwrap_or(&rest);
-    if name == "info" {
-        return Some((name, vec![rest.to_string()]));
-    }
-    Some((name, split_args(rest)))
+    // The last argument that a function takes keeps its commas.
+    let most = match name.as_str() {
+        "info" => 1,
+        "let" => 3,
+        _ => usize::MAX,
+    };
+    let args = split_args(rest.trim_start(), open, most);
+    Some((name, args))
 }
 
-fn split_args(input: &str) -> Vec<String> {
-    let chars: Vec<char> = input.chars().collect();
-    let mut args = Vec::new();
-    let mut cur = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '$' && i + 1 < chars.len() && (chars[i + 1] == '(' || chars[i + 1] == '{') {
-            let open = chars[i + 1];
-            let close = if open == '(' { ')' } else { '}' };
-            cur.push('$');
-            cur.push(open);
-            i += 2;
-            let mut depth = 1;
-            while i < chars.len() && depth > 0 {
-                if chars[i] == open {
-                    depth += 1;
-                } else if chars[i] == close {
-                    depth -= 1;
-                }
-                if depth > 0 {
-                    cur.push(chars[i]);
-                }
-                i += 1;
-            }
-            if depth == 0 {
-                cur.push(close);
-            }
+/// Split at the commas that are not inside a pair of the call's own brackets.
+fn split_args(input: &str, open: char, most: usize) -> Vec<String> {
+    let close = if open == '(' { ')' } else { '}' };
+    let mut args = vec![String::new()];
+    let mut depth = 0;
+    for ch in input.chars() {
+        if ch == ',' && depth == 0 && args.len() < most {
+            args.push(String::new());
             continue;
         }
-        if chars[i] == ',' {
-            args.push(std::mem::take(&mut cur));
-            i += 1;
-            continue;
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
         }
-        cur.push(chars[i]);
-        i += 1;
+        args.last_mut().expect("never empty").push(ch);
     }
-    args.push(cur);
     args
 }
 
@@ -989,6 +978,15 @@ $(info $(checked_list))\n";
         assert_eq!(info("A :::= x$$y\nA += $(E)\nE = 5\n$(info [$(A)])\n"), "[x$y 5]\n");
         let own = apply_makefile("A :::= x\nA += $(A)\n$(info [$(A)])\n");
         assert!(own.error.is_some_and(|error| error.contains("references itself")));
+    }
+
+    #[test]
+    fn commas_split_only_the_arguments_a_function_takes() {
+        let info = |text: &str| apply_makefile(text).info;
+        assert_eq!(info("$(info $(let a b,1 2,$b,$a))\n"), "2,1\n");
+        assert_eq!(info("F = $1-$2\n$(info $(call F,(a,b),c))\n"), "(a,b)-c\n");
+        assert_eq!(info("F = $1-$2\n$(info ${call F,(a,b),c})\n"), "(a-b)\n");
+        assert_eq!(info("$(info   a, b)\n"), "a, b\n");
     }
 
     #[test]
