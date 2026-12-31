@@ -48,6 +48,18 @@ const UNSUPPORTED_FUNCTIONS: [&str; 36] = [
     "words",
 ];
 
+/// Variables that GNU make defines itself. Read as undefined ones, they would
+/// expand to nothing without a word.
+const BUILT_IN_VARIABLES: &str = "\
+    .DEFAULT_GOAL .FEATURES .INCLUDE_DIRS .LIBPATTERNS .SHELLFLAGS .VARIABLES AR ARFLAGS AS CC \
+    CHECKOUT,v CO COMPILE.C COMPILE.F COMPILE.S COMPILE.c COMPILE.cc COMPILE.cpp COMPILE.def \
+    COMPILE.f COMPILE.m COMPILE.mod COMPILE.p COMPILE.r COMPILE.s CPP CTANGLE CURDIR CWEAVE CXX \
+    F77 F77FLAGS FC GET LD LEX LEX.l LEX.m LINK.C LINK.F LINK.S LINK.c LINK.cc LINK.cpp LINK.f \
+    LINK.m LINK.o LINK.p LINK.r LINK.s LINT LINT.c M2C MAKE MAKEFILE_LIST MAKEINFO MAKELEVEL \
+    MAKE_COMMAND MAKE_HOST MAKE_VERSION OBJC OUTPUT_OPTION PC PREPROCESS.F PREPROCESS.S \
+    PREPROCESS.r RM SHELL SUFFIXES TANGLE TEX TEXI2DVI WEAVE YACC YACC.m YACC.y MAKE_TERMERR \
+    MAKE_TERMOUT";
+
 /// Directives that are not supported yet and change what other lines mean.
 const UNSUPPORTED_DIRECTIVES: [&str; 13] = [
     "define", "ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "include", "-include",
@@ -95,13 +107,34 @@ fn default_goal(db: &Database) -> Option<&str> {
     db.default_goal.as_deref()
 }
 
-fn apply_makefile(text: &str) -> Database {
+/// The environment as variables. GNU make sets the names left out here itself.
+fn environment() -> BTreeMap<String, Var> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(name, _)| {
+            !["SHELL", "CURDIR", "MAKEFILE_LIST", "MAKEFLAGS", "MAKELEVEL"].contains(&name.as_str())
+        })
+        .map(|(name, value)| {
+            (
+                name,
+                Var {
+                    immediate: false,
+                    value,
+                    line: 0,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Read a makefile. `vars` are the variables that exist before.
+fn read_makefile(text: &str, vars: BTreeMap<String, Var>) -> Database {
     let mut db = Database {
         default_goal: None,
         oneshell: false,
         shell: None,
         shellflags: None,
-        vars: BTreeMap::new(),
+        vars,
         info: String::new(),
         error: None,
     };
@@ -349,6 +382,14 @@ fn assignment(
     // depends on that. Drop only the padding just after the operator.
     let value = trimmed[eq + 1..].trim_start();
     let operator = &trimmed[op_start..eq];
+    if name == ".RECIPEPREFIX" {
+        effects.unsupported(&name);
+        return None;
+    }
+    if matches!(operator, "+" | "?") && is_built_in(&name, vars) {
+        effects.unsupported(&format!("$({name})"));
+        return None;
+    }
     if let Some(old) = vars.get(&name)
         && matches!(operator, "+" | "?")
     {
@@ -556,8 +597,19 @@ fn unsupported_reference(inner: &str) -> Option<String> {
     }
 }
 
+/// True for a variable that has a value in GNU make, but none here.
+fn is_built_in(name: &str, vars: &BTreeMap<String, Var>) -> bool {
+    BUILT_IN_VARIABLES
+        .split(' ')
+        .any(|built_in| built_in == name)
+        && !vars.contains_key(name)
+}
+
 fn lookup(name: &str, vars: &BTreeMap<String, Var>, effects: &mut Effects, stack: &mut Vec<String>) -> String {
     let Some(var) = vars.get(name) else {
+        if is_built_in(name, vars) {
+            effects.unsupported(&format!("$({name})"));
+        }
         return String::new();
     };
     if var.immediate {
@@ -755,7 +807,7 @@ fn dispatch() -> i32 {
             return 2;
         }
     };
-    let db = apply_makefile(&text);
+    let db = read_makefile(&text, environment());
     if !db.info.is_empty() && print_text(std::io::stdout(), &db.info) != 0 {
         return 1;
     }
@@ -779,6 +831,10 @@ fn dispatch() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply_makefile(text: &str) -> Database {
+        read_makefile(text, BTreeMap::new())
+    }
 
     #[test]
     fn version_matches_make_4_4_1() {
@@ -975,6 +1031,10 @@ $(info $(checked_list))\n";
             ("$(info $(if a,b))", "$(if ...)"),
             ("A := $(B$(C))", "a computed variable name"),
             ("$(info $(A:a=b))", "$(NAME:FROM=TO)"),
+            ("$(info $(CURDIR))", "$(CURDIR)"),
+            ("CC ?= gcc", "$(CC)"),
+            ("RM += -r", "$(RM)"),
+            (".RECIPEPREFIX = >", ".RECIPEPREFIX"),
         ] {
             let db = apply_makefile(&format!("$(info before)\n{line}\n$(info after)\n"));
             assert_eq!(db.info, "before\n", "{line}");
@@ -1001,6 +1061,27 @@ $(info $(checked_list))\n";
         ] {
             assert_eq!(apply_makefile(line).error, None, "{line}");
         }
+    }
+
+    #[test]
+    fn variables_of_the_environment_are_set_before() {
+        let path = || environment().into_iter().filter(|(name, _)| name == "PATH");
+        assert_eq!(path().count(), 1);
+        for (text, value) in [
+            ("", "x"),
+            ("PATH ?= 1", "x"),
+            ("PATH += 1", "x 1"),
+            ("PATH = 1", "1"),
+        ] {
+            let mut vars: BTreeMap<String, Var> = path().collect();
+            vars.get_mut("PATH").unwrap().value = "$(B)".to_string();
+            let text = format!("{text}\nB = x\n$(info $(PATH))\n");
+            assert_eq!(read_makefile(&text, vars).info, format!("{value}\n"));
+        }
+        assert_eq!(
+            apply_makefile("CC = gcc\nCC += -g\n$(info $(CC))\n").info,
+            "gcc -g\n"
+        );
     }
 
     #[test]
