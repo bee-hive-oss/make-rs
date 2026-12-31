@@ -134,13 +134,7 @@ fn apply_makefile(text: &str) -> Database {
             }
             continue;
         }
-        if let Some((name, immediate, value)) = assignment(line, &db.vars) {
-            let stored = if immediate {
-                let mut stack = Vec::new();
-                expand(&value, &db.vars, &mut effects, &mut stack)
-            } else {
-                value
-            };
+        if let Some((name, immediate, stored)) = assignment(line, &db.vars, &mut effects) {
             if name == "SHELL" {
                 db.shell = Some(stored.clone());
             } else if name == ".SHELLFLAGS" {
@@ -301,9 +295,13 @@ fn strip_comment(line: &str) -> String {
     out
 }
 
-/// Name, whether the value is expanded now, and the value of an assignment.
+/// Name, whether the value is already expanded, and the value of an assignment.
 /// `+=` and `?=` are resolved against the variables defined so far.
-fn assignment(line: &str, vars: &BTreeMap<String, Var>) -> Option<(String, bool, String)> {
+fn assignment(
+    line: &str,
+    vars: &BTreeMap<String, Var>,
+    effects: &mut Effects,
+) -> Option<(String, bool, String)> {
     if line.starts_with('\t') {
         return None;
     }
@@ -329,25 +327,32 @@ fn assignment(line: &str, vars: &BTreeMap<String, Var>) -> Option<(String, bool,
     // depends on that. Drop only the padding just after the operator.
     let value = trimmed[eq + 1..].trim_start();
     let operator = &trimmed[op_start..eq];
-    let immediate = operator.contains(':');
     if let Some(old) = vars.get(name)
         && matches!(operator, "+" | "?")
     {
-        // The caller expands an immediate value again, so protect its `$`.
-        let mut joined = if old.immediate {
-            old.value.replace('$', "$$")
-        } else {
-            old.value.clone()
-        };
-        if operator == "+" && !value.is_empty() {
-            if !joined.is_empty() {
+        let mut joined = old.value.clone();
+        if operator == "+" {
+            let added = if old.immediate {
+                expand(value, vars, effects, &mut Vec::new())
+            } else {
+                value.to_string()
+            };
+            if !joined.is_empty() && !added.is_empty() {
                 joined.push(' ');
             }
-            joined.push_str(value);
+            joined.push_str(&added);
         }
         return Some((name.to_string(), old.immediate, joined));
     }
-    Some((name.to_string(), immediate, value.to_string()))
+    if !operator.contains(':') {
+        return Some((name.to_string(), false, value.to_string()));
+    }
+    let expanded = expand(value, vars, effects, &mut Vec::new());
+    // `:::=` expands now, but a later `+=` appends to it without expanding.
+    if operator == ":::" {
+        return Some((name.to_string(), false, expanded.replace('$', "$$")));
+    }
+    Some((name.to_string(), true, expanded))
 }
 
 /// True when a line ends with a backslash that is not escaped itself.
@@ -961,6 +966,16 @@ $(info $(checked_list))\n";
         for line in ["export A", "all: ; [ a != b ]", "\tdefine", "A = a\\\\", "if = 1"] {
             assert_eq!(apply_makefile(line).error, None, "{line}");
         }
+    }
+
+    #[test]
+    fn append_follows_the_kind_of_the_variable() {
+        let info = |text: &str| apply_makefile(text).info;
+        assert_eq!(info("A := x\nA += $(E)\n$(info [$(A)])\n"), "[x]\n");
+        assert_eq!(info("A := $$\nA += y\n$(info [$(A)])\n"), "[$ y]\n");
+        assert_eq!(info("A :::= x$$y\nA += $(E)\nE = 5\n$(info [$(A)])\n"), "[x$y 5]\n");
+        let own = apply_makefile("A :::= x\nA += $(A)\n$(info [$(A)])\n");
+        assert!(own.error.is_some_and(|error| error.contains("references itself")));
     }
 
     #[test]
