@@ -122,16 +122,19 @@ fn apply_makefile(text: &str) -> Database {
             break;
         }
         let line = line.trim_end_matches('\r');
+        let line = strip_comment(line);
+        let line = line.as_str();
         let trimmed = line.trim();
         if let Some(names) = undefine_names(line) {
             for name in names {
                 if name == ".DEFAULT_GOAL" {
                     db.default_goal = None;
                 }
+                db.vars.remove(&name);
             }
             continue;
         }
-        if let Some((name, immediate, value)) = assignment(line) {
+        if let Some((name, immediate, value)) = assignment(line, &db.vars) {
             let stored = if immediate {
                 let mut stack = Vec::new();
                 expand(&value, &db.vars, &mut effects, &mut stack)
@@ -243,11 +246,68 @@ fn command_argv(shell: &str, shellflags: &str, line: &str) -> Vec<String> {
     argv
 }
 
-fn assignment(line: &str) -> Option<(String, bool, String)> {
+/// Drop a comment. `\#` is a plain `#`, and one inside `$(...)` starts no comment.
+/// Recipe lines stay as they are, their comments belong to the shell.
+fn strip_comment(line: &str) -> String {
+    if line.starts_with('\t') {
+        return line.to_string();
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '#' => break,
+            '\\' => {
+                let run = chars[i..].iter().take_while(|c| **c == '\\').count();
+                i += run;
+                if chars.get(i) != Some(&'#') {
+                    out.extend(std::iter::repeat_n('\\', run));
+                    continue;
+                }
+                // Before a `#`, two backslashes stand for one.
+                out.extend(std::iter::repeat_n('\\', run / 2));
+                if run % 2 == 0 {
+                    break;
+                }
+                out.push('#');
+                i += 1;
+            }
+            '$' => {
+                let start = i;
+                i += 2;
+                let close = match chars.get(start + 1) {
+                    Some('(') => ')',
+                    Some('{') => '}',
+                    _ => '\0',
+                };
+                let mut depth = usize::from(close != '\0');
+                while i < chars.len() && depth > 0 {
+                    if chars[i] == chars[start + 1] {
+                        depth += 1;
+                    } else if chars[i] == close {
+                        depth -= 1;
+                    }
+                    i += 1;
+                }
+                out.extend(&chars[start..i.min(chars.len())]);
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Name, whether the value is expanded now, and the value of an assignment.
+/// `+=` and `?=` are resolved against the variables defined so far.
+fn assignment(line: &str, vars: &BTreeMap<String, Var>) -> Option<(String, bool, String)> {
     if line.starts_with('\t') {
         return None;
     }
-    let trimmed = line.trim();
+    let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
     }
@@ -256,18 +316,37 @@ fn assignment(line: &str) -> Option<(String, bool, String)> {
     let mut op_start = eq;
     if op_start > 0 && matches!(bytes[op_start - 1], b':' | b'+' | b'?' | b'!') {
         op_start -= 1;
-        if bytes[op_start] == b':' && op_start > 0 && bytes[op_start - 1] == b':' {
+        while bytes[op_start] == b':' && op_start > 0 && bytes[op_start - 1] == b':' {
             op_start -= 1;
         }
     }
     let name = trimmed[..op_start].trim();
-    if name.is_empty() || name.split_whitespace().nth(1).is_some() {
+    // With a colon in the name it is a rule: `all:A=1` sets A for one target.
+    if name.is_empty() || name.contains(':') || name.split_whitespace().nth(1).is_some() {
         return None;
     }
     // Keep trailing spaces. GNU make keeps them, and a later `let` bug
     // depends on that. Drop only the padding just after the operator.
     let value = trimmed[eq + 1..].trim_start();
-    let immediate = trimmed[op_start..eq].contains(':');
+    let operator = &trimmed[op_start..eq];
+    let immediate = operator.contains(':');
+    if let Some(old) = vars.get(name)
+        && matches!(operator, "+" | "?")
+    {
+        // The caller expands an immediate value again, so protect its `$`.
+        let mut joined = if old.immediate {
+            old.value.replace('$', "$$")
+        } else {
+            old.value.clone()
+        };
+        if operator == "+" && !value.is_empty() {
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(value);
+        }
+        return Some((name.to_string(), old.immediate, joined));
+    }
     Some((name.to_string(), immediate, value.to_string()))
 }
 
@@ -769,6 +848,32 @@ mod tests {
             "world",
         );
         assert_eq!(argv, vec!["echo", "hello", "world"]);
+    }
+
+    #[test]
+    fn variables_get_the_value_gnu_make_gives_them() {
+        for (text, value) in [
+            ("A = 1\nB = x\nA += $(B)\nB = y", "1 y"),
+            ("A := 1\nB = x\nA += $(B)\nB = y", "1 x"),
+            ("A := a$$b\nA += c", "a$b c"),
+            ("A =\nA += 2", "2"),
+            ("A = 1\nA +=", "1"),
+            ("A = 1\nA ?= 2", "1"),
+            ("A =\nA ?= 2", ""),
+            ("A ?= 2", "2"),
+            ("A :::= 2", "2"),
+            ("all:A=1", ""),
+            ("A = 1\nundefine A", ""),
+            ("A = x # c", "x "),
+            ("A = x\\#c", "x#c"),
+            ("A = x\\\\#c", "x\\"),
+            ("A = \\x", "\\x"),
+            ("A = $x#(", ""),
+            ("A = $(let q,#1,$(q))", "#1"),
+        ] {
+            let db = apply_makefile(&format!("{text}\n$(info [$(A)]) # $(info no)\n"));
+            assert_eq!(db.info, format!("[{value}]\n"), "{text}");
+        }
     }
 
     #[test]
