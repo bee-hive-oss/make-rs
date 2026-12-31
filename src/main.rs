@@ -613,6 +613,16 @@ fn eval_call(args: &[String], vars: &BTreeMap<String, Var>, effects: &mut Effect
     let fname = expand(args.first().map(String::as_str).unwrap_or(""), vars, effects, stack);
     let body = vars.get(fname.trim()).map(|var| var.value.clone()).unwrap_or_default();
     let mut local = vars.clone();
+    // An outer call may have had more arguments than this one.
+    local.retain(|name, _| !name.bytes().all(|byte| byte.is_ascii_digit()));
+    local.insert(
+        "0".to_string(),
+        Var {
+            immediate: true,
+            value: fname.trim().to_string(),
+            line: effects.line,
+        },
+    );
     for (i, arg) in args.iter().skip(1).enumerate() {
         let value = expand(arg, vars, effects, stack);
         local.insert(
@@ -987,6 +997,12 @@ $(info $(checked_list))\n";
         assert_eq!(info("F = $1-$2\n$(info $(call F,(a,b),c))\n"), "(a,b)-c\n");
         assert_eq!(info("F = $1-$2\n$(info ${call F,(a,b),c})\n"), "(a-b)\n");
         assert_eq!(info("$(info   a, b)\n"), "a, b\n");
+    }
+
+    #[test]
+    fn a_call_does_not_see_the_arguments_of_its_caller() {
+        let text = "F = $(call G,x)\nG = $1-$2-$0\n$(info $(call F,1,2))\n";
+        assert_eq!(apply_makefile(text).info, "x--G\n");
     }
 
     #[test]
