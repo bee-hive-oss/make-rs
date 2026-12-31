@@ -107,17 +107,20 @@ fn apply_makefile(text: &str) -> Database {
     };
     let mut effects = Effects::default();
     let mut in_recipe = false;
+    let mut after_rule = false;
     // Editors on Windows put a byte order mark in front of the first line.
     for line in text.trim_start_matches('\u{feff}').split('\n') {
         if effects.error.is_some() {
             break;
         }
         effects.line += 1;
+        let tab = line.starts_with('\t');
         // Recipes are not run yet, so a line that continues one is only skipped.
-        if in_recipe || line.starts_with('\t') {
+        if in_recipe || (tab && after_rule) {
             in_recipe = is_continued(line);
             continue;
         }
+        let line = line.trim_start_matches('\t');
         if let Some(what) = unsupported_line(line) {
             effects.unsupported(&what);
             break;
@@ -126,6 +129,10 @@ fn apply_makefile(text: &str) -> Database {
         let line = strip_comment(line);
         let line = line.as_str();
         let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        after_rule = false;
         if let Some(name) = undefined_name(line) {
             let name = expand_name(name, &db.vars, &mut effects);
             if name == ".DEFAULT_GOAL" {
@@ -153,12 +160,30 @@ fn apply_makefile(text: &str) -> Database {
         if effects.error.is_some() {
             break;
         }
+        if matches!(
+            trimmed.split_whitespace().next(),
+            Some("export" | "unexport" | "vpath")
+        ) {
+            continue;
+        }
+        if tab {
+            effects.error = Some(format!(
+                "{}: *** recipe commences before first target.  Stop.",
+                effects.line
+            ));
+            break;
+        }
         if trimmed.starts_with("$(") || trimmed.starts_with("${") {
             let mut stack = Vec::new();
-            let _ = expand(trimmed, &db.vars, &mut effects, &mut stack);
+            after_rule = expand(trimmed, &db.vars, &mut effects, &mut stack).contains(':');
             continue;
         }
         if let Some(target) = rule_target(line) {
+            // `all: A=1` sets a variable, a line with a tab after it is no recipe.
+            after_rule = !line
+                .split(';')
+                .next()
+                .is_some_and(|rule| rule.contains('='));
             if target == ".ONESHELL" {
                 db.oneshell = true;
             } else if db.default_goal.is_none()
@@ -166,11 +191,7 @@ fn apply_makefile(text: &str) -> Database {
             {
                 db.default_goal = Some(target);
             }
-        } else if !line.contains(':')
-            && !line.starts_with('\t')
-            && !matches!(trimmed.split_whitespace().next(), None | Some("export" | "unexport" | "vpath"))
-            && !trimmed.starts_with('#')
-        {
+        } else if !line.contains(':') {
             effects.error = Some(format!("{}: *** missing separator.  Stop.", effects.line));
         }
     }
@@ -244,11 +265,7 @@ fn command_argv(shell: &str, shellflags: &str, line: &str) -> Vec<String> {
 }
 
 /// Drop a comment. `\#` is a plain `#`, and one inside `$(...)` starts no comment.
-/// Recipe lines stay as they are, their comments belong to the shell.
 fn strip_comment(line: &str) -> String {
-    if line.starts_with('\t') {
-        return line.to_string();
-    }
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -305,13 +322,7 @@ fn assignment(
     vars: &BTreeMap<String, Var>,
     effects: &mut Effects,
 ) -> Option<(String, bool, String)> {
-    if line.starts_with('\t') {
-        return None;
-    }
     let trimmed = line.trim_start();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
     let eq = trimmed.find('=')?;
     let bytes = trimmed.as_bytes();
     let mut op_start = eq;
@@ -656,14 +667,7 @@ fn undefined_name(line: &str) -> Option<&str> {
 }
 
 fn rule_target(line: &str) -> Option<String> {
-    if line.starts_with('\t') {
-        return None;
-    }
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
-    let (lhs, _) = trimmed.split_once(':')?;
+    let (lhs, _) = line.trim().split_once(':')?;
     if lhs.contains('=') {
         return None;
     }
@@ -988,9 +992,34 @@ $(info $(checked_list))\n";
         }
         let recipe = "all:\n\techo a \\\nifeq \\\n\tb\n$(info end)\n";
         assert_eq!(apply_makefile(recipe).info, "end\n");
-        for line in ["export A", "all: ; [ a != b ]", "\tdefine", "A = a\\\\", "if = 1"] {
+        for line in [
+            "export A",
+            "all: ; [ a != b ]",
+            "all:\n\tdefine",
+            "A = a\\\\",
+            "if = 1",
+        ] {
             assert_eq!(apply_makefile(line).error, None, "{line}");
         }
+    }
+
+    #[test]
+    fn a_line_with_a_tab_is_a_recipe_only_after_a_rule() {
+        for (text, value) in [
+            ("\tA = 1# c", "1"),
+            ("all:\nB = 2\n\tA = 1", "1"),
+            ("all:\n$(info b)\n\tA = 1", "1"),
+            ("all: B = 2\n\tA = 1", "1"),
+            ("all:\n\n# c\n\tA = 1", ""),
+            ("all: ; b=2\n\tA = 1", ""),
+            ("$(E)all:\n\tA = 1", ""),
+        ] {
+            let info = apply_makefile(&format!("{text}\n$(info [$(A)])\n")).info;
+            assert!(info.ends_with(&format!("[{value}]\n")), "{text}: {info}");
+        }
+        let error = "1: *** recipe commences before first target.  Stop.";
+        assert_eq!(apply_makefile("\tall: b\n").error.as_deref(), Some(error));
+        assert_eq!(apply_makefile("\t# c\n\t\n").error, None);
     }
 
     #[test]
