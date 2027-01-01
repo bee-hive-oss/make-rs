@@ -18,6 +18,7 @@ GNU_SELFCHECK = { total = 137, min = 133 }
 GNU_TESTSUITE = { total = 137, min = 0 }
 
 [site]
-description = "A planned Rust port of GNU make."
+description = "A Rust port of GNU make."
 upstream = "GNU make 4.4.1"
-status = "planned"
+status = "in-progress"
+license = "GPL-3.0-or-later"
